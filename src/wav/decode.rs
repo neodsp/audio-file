@@ -82,7 +82,7 @@ pub(crate) struct OpenWav<R> {
     container_bytes: u16,
     block_align: u64,
     data_start: u64,
-    num_frames: u64,
+    pub(crate) num_frames: u64,
 }
 
 /// Attempts to open `reader` as a WAV file this decoder can read frames from.
