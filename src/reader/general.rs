@@ -17,7 +17,10 @@ use std::path::Path;
 use num_traits::Float;
 use symphonia::core::audio::Channels;
 use symphonia::core::codecs::CodecParameters;
-use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions, CODEC_ID_NULL_AUDIO};
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_VORBIS};
+use symphonia::core::codecs::audio::{
+    AudioCodecId, AudioDecoder, AudioDecoderOptions, CODEC_ID_NULL_AUDIO,
+};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track, TrackType};
@@ -31,6 +34,7 @@ use super::{Decoded, Layout, MAX_PREALLOC_SAMPLES, Plan, ReadConfig, ReadError};
 /// format reader so that the reader can be borrowed mutably again.
 struct TrackInfo {
     id: u32,
+    codec: AudioCodecId,
     sample_rate: u32,
     channels: Option<usize>,
     time_base: Option<TimeBase>,
@@ -87,6 +91,7 @@ fn prepare_track(
     let decoder = symphonia::default::get_codecs().make_audio_decoder(params, dec_opts)?;
     let info = TrackInfo {
         id: track.id,
+        codec: params.codec,
         sample_rate: params.sample_rate.ok_or(ReadError::NoSampleRate)?,
         channels: params.channels.as_ref().map(Channels::count),
         time_base: track.time_base,
@@ -134,6 +139,35 @@ fn open_format(path: &Path) -> Result<Box<dyn FormatReader>, ReadError> {
         FormatOptions::default(),
         MetadataOptions::default(),
     )?)
+}
+
+/// Containers and codecs whose range reads join into exactly the whole read
+/// (see [`super::parallel`]): each is a native stream whose rate comes from the
+/// bitstream's own header, with a time base of one tick per frame.
+const SPLITTABLE: [(&str, AudioCodecId); 3] = [
+    ("flac", CODEC_ID_FLAC),
+    ("mp3", CODEC_ID_MP3),
+    ("ogg", CODEC_ID_VORBIS),
+];
+
+/// The declared shape of `path`, if it is on [`SPLITTABLE`], says how long it
+/// is, and can be seeked frame-exactly. `None` for anything else, including a
+/// file that cannot be opened: the one-thread read reports that itself.
+pub(super) fn splittable(path: &Path) -> Option<super::parallel::Source> {
+    let format = open_format(path).ok()?;
+    let (track, _) = select_track(&*format, &Default::default()).ok()?;
+    let short_name = format.format_info().short_name;
+    if !SPLITTABLE.contains(&(short_name, track.codec)) {
+        return None;
+    }
+    if !time_base_has_exact_frames(track.time_base?, track.sample_rate) {
+        return None;
+    }
+    Some(super::parallel::Source {
+        sample_rate: track.sample_rate,
+        channels: track.channels?,
+        num_frames: track.num_frames?,
+    })
 }
 
 /// The general decoding path, for every format the wav fast path in [`super`]
@@ -638,6 +672,7 @@ mod tests {
     fn test_declared_plan_is_used_when_nothing_was_decoded() {
         let track = |channels| TrackInfo {
             id: 0,
+            codec: CODEC_ID_NULL_AUDIO,
             sample_rate: 48_000,
             channels,
             time_base: None,

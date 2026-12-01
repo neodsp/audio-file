@@ -17,7 +17,7 @@ thiserror = "2"
 
 audio-blocks = { version = "0.7", optional = true }
 audioadapter-buffers = { version = "5", optional = true }
-rubato = { version = "5", optional = true }
+rubato = { version = "5.0.1", optional = true }
 symphonia = { version = "0.6", default-features = false, optional = true }
 
 [dev-dependencies]

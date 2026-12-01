@@ -121,6 +121,30 @@ let audio = audio_file::read::<f32>(
 A file is either read in full or not at all: a packet the decoder rejects fails the whole read
 rather than being skipped over or filled in.
 
+### Reading on several threads
+
+Decoding a long file takes long. `threads` lets a read split it: the selection is cut into
+frame ranges of at least ten seconds, decoded side by side and joined, and resampling is cut
+into ranges of time the same way. The result is exactly what one thread reads, sample for
+sample, so this changes how long a read takes and nothing else.
+
+```rust
+let threads = std::thread::available_parallelism()?;
+let audio = audio_file::read::<f32>(
+    "test_data/test_4ch.wav",
+    audio_file::ReadConfig {
+        threads: Some(threads),
+        ..Default::default()
+    },
+)?;
+```
+
+Only sources where joined ranges have been verified to equal a whole read are split: wav read
+by the built-in decoder, native FLAC, MP3, and Vorbis in Ogg. Anything else, AAC and every
+Matroska file among them, is decoded in one piece as before, and only its resampling uses the
+threads. On a five-and-a-half-minute track, four threads read FLAC, MP3 and Vorbis about three
+times as fast as one, with or without resampling.
+
 ## Writing
 
 Output is always wav. [`WriteConfig`](https://docs.rs/audio-file/latest/audio_file/writer/struct.WriteConfig.html) picks the sample format:

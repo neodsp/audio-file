@@ -89,3 +89,14 @@ rm /tmp/audio-file-48k.ogg /tmp/audio-file-44k.ogg
 ffmpeg -y -i test_data/test_1ch.wav -t 0.02 -map 0:a:0 -map 0:a:0 -map_metadata -1 \
     -c:a:0 ac3 -c:a:1 pcm_s16le -disposition:a:0 default -disposition:a:1 0 \
     test_data/test_unusable_default.mka
+
+# Six seconds of stereo in the formats a parallel read splits: native FLAC,
+# MP3 and Ogg Vorbis. Long enough to cut into ranges on both sides of the
+# reader's one-second seek threshold, so joined range reads are compared with a
+# whole-file read across real seeks.
+ffmpeg -y -stream_loop 5 -i test_data/test_4ch.wav -ac 2 -map_metadata -1 \
+    -c:a flac -compression_level 12 test_data/test_stereo_6s.flac
+ffmpeg -y -stream_loop 5 -i test_data/test_4ch.wav -ac 2 -map_metadata -1 \
+    -c:a libmp3lame -q:a 5 test_data/test_stereo_6s.mp3
+ffmpeg -y -stream_loop 5 -i test_data/test_4ch.wav -ac 2 -map_metadata -1 \
+    -c:a libvorbis -q:a 5 test_data/test_stereo_6s.ogg

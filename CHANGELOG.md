@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Reading on several threads.** `ReadConfig::threads` lets a read cut a long
+  selection into frame ranges of at least ten seconds, decode them side by side
+  and join them, and resample in ranges of time side by side. The result is the
+  same as reading on one thread, sample for sample. Only sources where that has
+  been verified are split: wav through the built-in decoder, native FLAC, MP3,
+  and Vorbis in Ogg; everything else decodes in one piece, and only its
+  resampling uses the threads. On a five-and-a-half-minute track, four threads
+  read FLAC, MP3 and Vorbis about three times as fast as one, with or without
+  resampling.
+
+### Changed
+
+- **Breaking:** `ReadConfig` has a new public field, `threads`. A `ReadConfig`
+  written out field by field needs `threads: None` added; one built with
+  `..Default::default()` is unaffected.
+- **Breaking:** `read` and `read_block` require the sample type to be `Send`.
+  `f32` and `f64`, the types they are meant for, already are.
+- The minimum `rubato` is now 5.0.1. Its `process_all_into_buffer`, which
+  resampling relies on, left stale frames at the start of the output in
+  5.0.0.
+
 ## [0.5.1] - 2026-11-04
 
 ### Changed

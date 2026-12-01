@@ -23,6 +23,7 @@
 //! - **FLAC** is capped at 8 channels by the format itself.
 
 use std::fs::File;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use num_traits::Float;
@@ -33,6 +34,7 @@ use crate::resample::{ResampleError, resample};
 
 #[cfg(feature = "symphonia")]
 mod general;
+mod parallel;
 
 /// What [`read`] needs of a sample type beyond being a float, which is whatever
 /// the resampler needs of it. With the `resample` feature that is
@@ -155,6 +157,24 @@ pub struct ReadConfig {
     /// cannot ask for a rate that nothing would resample to.
     #[cfg(feature = "resample")]
     pub sample_rate: Option<u32>,
+    /// Threads the read may use. `None`, like `Some(1)`, reads on the calling
+    /// thread.
+    ///
+    /// With more, a long read is split into frame ranges that are decoded side
+    /// by side and joined, and resampling is split into ranges of time the
+    /// same way. The result is the same, sample for sample, as reading on one
+    /// thread: only sources where that has been verified are split - the
+    /// built-in wav decoder, native FLAC, MP3, and Vorbis in Ogg - and
+    /// everything else is decoded in one piece whatever this says. A range is
+    /// never shorter than ten seconds, so a short read stays on one thread.
+    pub threads: Option<NonZeroUsize>,
+}
+
+impl ReadConfig {
+    /// The number of threads the read may use, at least one.
+    fn thread_count(&self) -> usize {
+        self.threads.map_or(1, NonZeroUsize::get)
+    }
 }
 
 /// Upper bound for the pre-allocation derived from the container metadata, so
@@ -177,7 +197,7 @@ pub(crate) const MAX_PREALLOC_SAMPLES: usize = 16 * 1024 * 1024;
 /// The `stop` position of [`ReadConfig`] is exclusive, so reading from frame 100
 /// to frame 200 yields 100 frames. A `start` position beyond the end of the file
 /// yields no samples.
-pub fn read<F: Float + ResampleSample>(
+pub fn read<F: Float + ResampleSample + Send>(
     path: impl AsRef<Path>,
     config: ReadConfig,
 ) -> Result<Audio<F>, ReadError> {
@@ -196,7 +216,7 @@ pub fn read<F: Float + ResampleSample>(
 /// the decoded rate. Without the `resample` feature there is no rate to
 /// resample to, so the decoded audio passes through unchanged.
 #[cfg(feature = "resample")]
-fn resolve_output_rate<F: Float + ResampleSample>(
+fn resolve_output_rate<F: Float + ResampleSample + Send>(
     decoded: Decoded<F>,
     config: &ReadConfig,
 ) -> Result<(Vec<F>, u32), ReadError> {
@@ -207,6 +227,7 @@ fn resolve_output_rate<F: Float + ResampleSample>(
                 decoded.num_channels,
                 decoded.sample_rate,
                 sr_out,
+                config.thread_count(),
             )?,
             sr_out,
         ),
@@ -338,7 +359,18 @@ fn try_native_wav<F: Float>(
     }))
 }
 
-fn decode<F: Float>(path: &Path, config: &ReadConfig) -> Result<Decoded<F>, ReadError> {
+fn decode<F: Float + Send>(path: &Path, config: &ReadConfig) -> Result<Decoded<F>, ReadError> {
+    let threads = config.thread_count();
+    if threads > 1
+        && let Some(decoded) = parallel::decode(path, config, threads)?
+    {
+        return Ok(decoded);
+    }
+    decode_sequential(path, config)
+}
+
+/// Decode `config`'s selection on the calling thread, at the file's own rate.
+fn decode_sequential<F: Float>(path: &Path, config: &ReadConfig) -> Result<Decoded<F>, ReadError> {
     if let Some(decoded) = try_native_wav(path, config)? {
         return Ok(decoded);
     }
@@ -390,7 +422,7 @@ fn position_to_frame(position: Position, sample_rate: u32) -> Option<usize> {
 }
 
 #[cfg(feature = "audio-blocks")]
-pub fn read_block<F: num_traits::Float + 'static + ResampleSample>(
+pub fn read_block<F: num_traits::Float + 'static + ResampleSample + Send>(
     path: impl AsRef<Path>,
     config: ReadConfig,
 ) -> Result<(audio_blocks::Interleaved<F>, u32), ReadError> {
@@ -474,6 +506,7 @@ mod tests {
                     num_channels: Some(2),
                     #[cfg(feature = "resample")]
                     sample_rate: None,
+                    threads: None,
                 },
             )
             .unwrap();
@@ -891,6 +924,7 @@ mod tests {
             num_channels: Some(2),
             #[cfg(feature = "resample")]
             sample_rate: None,
+            threads: None,
         };
 
         // Frame positions follow the given sample rate, not the config
@@ -1130,6 +1164,7 @@ mod tests {
             num_channels: Some(2),
             #[cfg(feature = "resample")]
             sample_rate: None,
+            threads: None,
         };
 
         let audio = read::<f32>("test_data/test_4ch.wav", config()).unwrap();
