@@ -1,47 +1,116 @@
 name: Publish
 
-# Publishes to crates.io when a version tag (e.g. `0.2.0`) is pushed for a commit on main.
-# Uses crates.io trusted publishing, so no API token is stored in the repository.
+# Releases whatever version Cargo.toml names, once it reaches main: publishes it
+# to crates.io, then tags the commit and creates its GitHub release, with that
+# version's CHANGELOG section as the notes. A release is a PR that bumps the
+# version and the changelog; merging it is the whole release.
+#
+# A push whose version already has a GitHub release does nothing, so ordinary
+# merges pass straight through. Every step skips what is already done, so a run
+# that failed halfway is finished by running it again (workflow_dispatch).
+#
+# Uses crates.io trusted publishing, so no API token is stored in the
+# repository. The trusted publisher is registered for this file name, so the
+# file must keep it.
 on:
   push:
-    tags: ["[0-9]+.[0-9]+.[0-9]+*"]
+    branches: [main]
+  workflow_dispatch:
+
+# Never two releases at once, and never one cut off halfway.
+concurrency:
+  group: publish
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   publish:
-    name: Publish to crates.io
+    name: Publish to crates.io and GitHub
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       # requests the OIDC token that crates.io exchanges for a short-lived publish token
       id-token: write
-      contents: read
+      # creates the tag and the GitHub release
+      contents: write
     steps:
       - uses: actions/checkout@v7
         with:
-          # full history, so the check below can see main
+          # full history, so an existing tag can be checked against main
           fetch-depth: 0
-
-      - name: Check that the tag is on main
-        run: |
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::Tag $GITHUB_REF_NAME points to a commit that isn't on main"
-            exit 1
-          fi
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Check that the tag matches the version in Cargo.toml
+      - name: Find the version and what is left to do
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          if [ "$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME doesn't match the Cargo.toml version $version"
-            exit 1
+          name=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].name')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          if gh release view "$version" > /dev/null 2>&1; then
+            echo "$version already has a GitHub release, nothing to do."
+            echo "released=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "released=false" >> "$GITHUB_OUTPUT"
+
+          # crates.io asks API clients to identify themselves.
+          status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -A "$name release workflow (github.com/$GITHUB_REPOSITORY)" \
+            "https://crates.io/api/v1/crates/$name/$version")
+          case "$status" in
+            200) echo "published=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::crates.io answered $status for $name $version"; exit 1 ;;
+          esac
+
+          # An existing tag must already be this commit's or one before it on
+          # main, never something unrelated that happens to carry the name.
+          if git ls-remote --exit-code --tags origin "refs/tags/$version" > /dev/null; then
+            git fetch --quiet origin "refs/tags/$version:refs/tags/$version"
+            if ! git merge-base --is-ancestor "refs/tags/$version" "$GITHUB_SHA"; then
+              echo "::error::Tag $version exists but is not on main"
+              exit 1
+            fi
           fi
 
+      - name: Take the release notes from the changelog
+        if: steps.state.outputs.released == 'false'
+        env:
+          VERSION: ${{ steps.state.outputs.version }}
+        run: |
+          # Everything between this version's heading and the next one.
+          awk -v heading="## [$VERSION]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' | sed -e ':a' -e '/^\n*$/{$d;N;ba' -e '}' > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGELOG.md has no section for $VERSION (expected a heading starting with '## [$VERSION]')"
+            exit 1
+          fi
+          cat notes.md
+
       - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.state.outputs.released == 'false' && steps.state.outputs.published == 'false'
         id: auth
-      - run: cargo publish --locked
+
+      - name: Publish to crates.io
+        if: steps.state.outputs.released == 'false' && steps.state.outputs.published == 'false'
+        run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+      - name: Tag and create the GitHub release
+        if: steps.state.outputs.released == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.state.outputs.version }}
+        # Tags this commit, unless the tag already exists, in which case the
+        # release is made for it as it stands.
+        run: gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --notes-file notes.md
